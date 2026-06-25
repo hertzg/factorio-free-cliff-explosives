@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Publish to Factorio Mod Portal
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read mod name and version
+        id: mod
+        run: |
+          name=$(jq -r .name info.json)
+          version=$(jq -r .version info.json)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $name v$version"
+
+      - name: Check if version already published
+        id: check
+        run: |
+          name='${{ steps.mod.outputs.name }}'
+          version='${{ steps.mod.outputs.version }}'
+          published=$(curl -sf "https://mods.factorio.com/api/mods/$name" \
+            | jq -r --arg v "$version" '.releases[]?.version | select(. == $v)' || true)
+          if [ "$published" = "$version" ]; then
+            echo "v$version is already on the portal, skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build mod zip
+        if: steps.check.outputs.skip != 'true'
+        id: build
+        run: |
+          name='${{ steps.mod.outputs.name }}'
+          version='${{ steps.mod.outputs.version }}'
+          folder="${name}_${version}"
+          zip="${folder}.zip"
+          # Factorio requires a single top-level folder named <name>_<version>.
+          # Stage only the files the mod ships (exclude repo/CI cruft and the
+          # portal-only thumbnail).
+          rsync -a --exclude='.git' \
+                   --exclude='.github' \
+                   --exclude='thumbnail.png' \
+                   --exclude='*.zip' \
+                   ./ "$folder/"
+          zip -r "$zip" "$folder"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Factorio Mod Portal
+        if: steps.check.outputs.skip != 'true'
+        env:
+          FACTORIO_TOKEN: ${{ secrets.FACTORIO_TOKEN }}
+        run: |
+          name='${{ steps.mod.outputs.name }}'
+          zip='${{ steps.build.outputs.zip }}'
+
+          # Step 1: init upload -> get a one-time upload URL.
+          upload_url=$(curl -sf \
+            -H "Authorization: Bearer $FACTORIO_TOKEN" \
+            -F "mod=$name" \
+            https://mods.factorio.com/api/v2/mods/releases/init_upload \
+            | jq -r .upload_url)
+
+          if [ -z "$upload_url" ] || [ "$upload_url" = "null" ]; then
+            echo "Failed to get upload URL from the mod portal." >&2
+            exit 1
+          fi
+
+          # Step 2: upload the zip.
+          response=$(curl -sf -F "file=@$zip" "$upload_url")
+          echo "$response"
+          echo "$response" | jq -e '.success == true' > /dev/null
